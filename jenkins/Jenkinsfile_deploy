@@ -1,0 +1,137 @@
+pipeline {
+    agent any
+
+    environment {
+        AWS_DEFAULT_REGION = 'us-east-1'
+        TF_DIR             = 'terraform'
+        TF_VAR_aws_region  = 'us-east-1'
+        TF_VAR_admin_key_name = 'vockey'
+    }
+
+    parameters {
+        // Active Choice parameter is defined via active_choice_vpcs.groovy
+        // See Jenkins job configuration - it lists existing VPCs for reference
+        string(
+            name: 'PROJECT_NAME',
+            defaultValue: 'tp-ez',
+            description: 'Project name prefix for all resources'
+        )
+        string(
+            name: 'VPC_CIDR',
+            defaultValue: '10.0.0.0/16',
+            description: 'CIDR block for the new VPC'
+        )
+        string(
+            name: 'INSTANCE_TYPE',
+            defaultValue: 't2.micro',
+            description: 'EC2 instance type for all machines'
+        )
+        booleanParam(
+            name: 'AUTO_APPROVE',
+            defaultValue: false,
+            description: 'Auto-approve Terraform apply (skip manual confirmation)'
+        )
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo "==> Checking out repository..."
+                checkout scm
+            }
+        }
+
+        stage('Validate AWS Credentials') {
+            steps {
+                echo "==> Validating AWS credentials..."
+                sh '''
+                    aws sts get-caller-identity
+                    aws configure get region
+                    echo "Key pairs available:"
+                    aws ec2 describe-key-pairs --query "KeyPairs[*].KeyName" --output table
+                '''
+            }
+        }
+
+        stage('Terraform Init') {
+            steps {
+                echo "==> Initializing Terraform..."
+                dir("${TF_DIR}") {
+                    sh 'terraform init -input=false'
+                }
+            }
+        }
+
+        stage('Terraform Validate') {
+            steps {
+                echo "==> Validating Terraform configuration..."
+                dir("${TF_DIR}") {
+                    sh 'terraform validate'
+                }
+            }
+        }
+
+        stage('Terraform Plan') {
+            steps {
+                echo "==> Generating Terraform execution plan..."
+                dir("${TF_DIR}") {
+                    sh """
+                        terraform plan \
+                            -var="project_name=${params.PROJECT_NAME}" \
+                            -var="vpc_cidr=${params.VPC_CIDR}" \
+                            -var="instance_type=${params.INSTANCE_TYPE}" \
+                            -var="admin_key_name=${TF_VAR_admin_key_name}" \
+                            -out=tfplan \
+                            -input=false
+                    """
+                }
+            }
+        }
+
+        stage('Approval') {
+            when {
+                expression { return !params.AUTO_APPROVE }
+            }
+            steps {
+                timeout(time: 10, unit: 'MINUTES') {
+                    input message: 'Review the Terraform plan above. Proceed with deployment?',
+                          ok: 'Deploy'
+                }
+            }
+        }
+
+        stage('Terraform Apply') {
+            steps {
+                echo "==> Applying Terraform plan..."
+                dir("${TF_DIR}") {
+                    sh 'terraform apply -input=false tfplan'
+                }
+            }
+        }
+
+        stage('Display Outputs') {
+            steps {
+                echo "==> Deployment complete. Infrastructure outputs:"
+                dir("${TF_DIR}") {
+                    sh 'terraform output'
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "✅ Deployment successful!"
+        }
+        failure {
+            echo "❌ Deployment failed. Check logs above."
+        }
+        always {
+            // Archive the plan for audit trail
+            dir("${TF_DIR}") {
+                archiveArtifacts artifacts: 'tfplan', allowEmptyArchive: true
+            }
+        }
+    }
+}
